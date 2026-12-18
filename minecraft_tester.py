@@ -304,7 +304,10 @@ class SequentialBotManager:
                 low = line.lower()
                 if 'successfully spawned' in low:
                     print(f"      {line.split(']')[0]}] OK masuk server")
-                elif 'kicked' in low or 'throttled' in low or 'econnreset' in low or 'uncaught' in low:
+                elif '[debug]' in low:
+                    print(f"      {line[:200]}")
+                elif any(k in low for k in ('kicked', 'throttled', 'econnreset', 'uncaught', 'error',
+                                            'terputus', 'tertahan', 'tahap ->')):
                     print(f"      {line[:160]}")
         except Exception:
             pass
@@ -346,7 +349,8 @@ BOT_TYPES = {
 
 class EnhancedPerformanceTester:
 
-    def __init__(self, config_path="config.json"):
+    def __init__(self, config_path="config.json", debug=False):
+        self.debug = debug
         with open(config_path, 'r', encoding='utf-8') as f:
             self.config = json.load(f)
         self.server = self.config["server"]
@@ -406,7 +410,8 @@ class EnhancedPerformanceTester:
 
         manager = SequentialBotManager(self.server_host, self.server_port,
                                        script=bot_def['script'], prefix=bot_def['prefix'],
-                                       version=version)
+                                       version=version,
+                                       extra_args=['--debug'] if self.debug else None)
         spawned = 0
         try:
             spawned = manager.spawn_sequential(scenario['player_count'], delay, per_proc)
@@ -514,6 +519,8 @@ async def main():
     parser = argparse.ArgumentParser(description="Minecraft server stress tester")
     parser.add_argument('--config', default='config.json')
     parser.add_argument('--scenario', help='nama skenario di config.json (tanpa menu)')
+    parser.add_argument('--debug', action='store_true',
+                        help='bot mencetak semua paket saat login/configuration')
     args = parser.parse_args()
 
     print("""
@@ -521,7 +528,7 @@ async def main():
 MINECRAFT SERVER PERFORMANCE TESTER
 ===========================================
     """)
-    tester = EnhancedPerformanceTester(args.config)
+    tester = EnhancedPerformanceTester(args.config, debug=args.debug)
     scenario = args.scenario or ask_scenario(tester)
     await tester.run_test(scenario)
 

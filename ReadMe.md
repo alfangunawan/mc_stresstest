@@ -190,6 +190,11 @@ Patokan: MSPT di bawah 50 ms = server masih 20 TPS. Di atas itu pemain mulai mer
 
 ## Troubleshooting
 
+- Bot hanya sampai "UUID of player LR_x is ..." di log server, tidak pernah "joined the game":
+  - Bot tertahan di tahap configuration. Penyebabnya mineflayer lama yang tidak mengirim Client Information saat configuration. Jalankan `git pull` lalu `npm install` (butuh mineflayer 4.39+ / minecraft-protocol 1.68+).
+  - Log bot sekarang menampilkan tahap koneksi (`tahap -> login/configuration/play`). Bot yang belum spawn setelah 60 detik ditulis `TERTAHAN` lalu mencoba lagi.
+  - Untuk melihat paket apa saja yang diterima saat configuration: `python minecraft_tester.py --scenario lava_smoke --debug`.
+
 - Connection throttled! Please wait before reconnecting:
   - Tanda throttle join aktif; naikkan delay spawn (mis. 4–5 detik) atau ubah bukkit.yml: settings.connection-throttle: -1.
 - Failed to decode packet 'serverbound/minecraft:hello':
