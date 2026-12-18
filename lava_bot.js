@@ -234,13 +234,59 @@ class LavaBot {
     bot.on('respawn', () => {
       this.lavaY = null; this.roundBar = false; this.pvp = false; this.shaftDepth = 0
       this.nav = null; this.fight = null; this.lobbyAnchor = null; this.roundStart = 0
+      this.groundY = null
     })
     // Kena pukul/snowball: balas atau kabur, seperti refleks pemain
     bot.on('entityHurt', (entity) => { if (entity === bot.entity) this.onHurt() })
 
+    // Posisi dipaksa server (teleport, pindah world, koreksi gerak): pijakan lama tidak berlaku lagi
+    bot.on('forcedMove', () => {
+      this.lastTeleportAt = Date.now()
+      this.groundY = bot.entity ? bot.entity.position.y : null
+      this.stats.forcedMoves = (this.stats.forcedMoves || 0) + 1
+    })
+    // Angka tidak wajar (NaN/tak hingga) di paket gerak membuat server meng-kick
+    // "invalid_player_movement": paket seperti itu dibuang dan dicatat.
+    const MOVE_PACKETS = new Set(['position', 'position_look', 'look'])
+    const rawWrite = client.write.bind(client)
+    client.write = (name, params) => {
+      if (MOVE_PACKETS.has(name) && params) {
+        const bad = ['x', 'y', 'z', 'yaw', 'pitch'].filter(k => k in params && !Number.isFinite(params[k]))
+        if (bad.length) {
+          this.stats.badMovePackets = (this.stats.badMovePackets || 0) + 1
+          if (!this.stats.badMoveSample) this.stats.badMoveSample = { fields: bad, act: this.act, at: Date.now() }
+          const e = bot.entity
+          if (e) {
+            if (![e.velocity.x, e.velocity.y, e.velocity.z].every(Number.isFinite)) e.velocity.set(0, 0, 0)
+            if (!Number.isFinite(e.yaw)) e.yaw = 0
+            if (!Number.isFinite(e.pitch)) e.pitch = 0
+          }
+          return
+        }
+      }
+      return rawWrite(name, params)
+    }
+
     bot.on('kicked', (reason) => {
       const text = typeof reason === 'string' ? reason : JSON.stringify(reason)
-      this.stats.kicks.push({ at: Date.now(), reason: text.slice(0, 300) })
+      const now = Date.now()
+      const e = bot.entity
+      const lastDeath = (this.stats.deathLog || []).slice(-1)[0]
+      const m = text.match(/multiplayer\.disconnect\.([a-z_]+)/)
+      this.stats.kicks.push({
+        at: now,
+        reason: text.slice(0, 300),
+        key: m ? m[1] : text.slice(0, 60),
+        inRound: this.roundBar,
+        roundSec: this.roundStart ? Math.round((now - this.roundStart) / 1000) : null,
+        act: this.act || null,
+        mode: bot.game?.gameMode || null,
+        onGround: e ? e.onGround : null,
+        physics: bot.physicsEnabled,
+        y: e ? Math.round(e.position.y * 10) / 10 : null,
+        msSinceTeleport: this.lastTeleportAt ? now - this.lastTeleportAt : null,
+        msSinceDeath: lastDeath ? now - lastDeath.at : null
+      })
       this.log(`kicked: ${text.slice(0, 160)}`)
     })
     bot.on('error', (e) => this.log(`error: ${e?.message || e}`))
@@ -261,7 +307,9 @@ class LavaBot {
     let n = 0
     while (!this.stopped && this.bot === bot && bot.entity) {
       try {
-        if (!this.busy) {
+        // Wajib di sini: saat fisika mati, physicsTick berhenti, jadi motorTick tidak bisa menyalakannya lagi
+        const loaded = this.chunkLoadedBelow()
+        if (loaded && !this.busy) {
           this.busy = true
           try { await this.think() } finally { this.busy = false }
         }
@@ -311,10 +359,26 @@ class LavaBot {
 
   // Chunk di bawah kaki belum dikirim server = world masih termuat (baru join / baru teleport ke arena).
   // Fisika dimatikan sementara supaya bot tidak jatuh menembus chunk kosong ke void.
+  // Server meng-kick ("flying") pemain yang diam di udara 4 detik. Jadi kalau bot terhenti di udara
+  // (melompat masuk chunk yang belum termuat), ia turun pelan seperti client asli sampai setinggi
+  // pijakan terakhirnya, bukan melayang.
   chunkLoadedBelow () {
     const bot = this.bot
-    const loaded = bot.blockAt(bot.entity.position.offset(0, -1, 0)) !== null
-    if (bot.physicsEnabled !== loaded) bot.physicsEnabled = loaded
+    const e = bot.entity
+    const loaded = bot.blockAt(e.position.offset(0, -1, 0)) !== null
+    if (bot.physicsEnabled !== loaded) {
+      bot.physicsEnabled = loaded
+      if (!loaded) { bot.clearControlStates(); e.velocity.set(0, 0, 0) }
+    }
+    if (loaded) {
+      if (e.onGround) this.groundY = e.position.y
+    } else if (this.groundY != null && e.position.y > this.groundY) {
+      const now = Date.now()
+      const dt = Math.min(0.3, (now - (this.lastSink || now - 50)) / 1000)
+      e.position.y = Math.max(this.groundY, e.position.y - 2 * dt)
+      this.stats.sinkTicks = (this.stats.sinkTicks || 0) + 1
+    }
+    this.lastSink = Date.now()
     return loaded
   }
 
@@ -646,6 +710,8 @@ class LavaBot {
       }
     }
 
+    // Di dalam air lompatan tidak cukup tinggi dan blok pasti ditolak server: cari daratan dulu
+    if (bot.entity.isInWater) { this.fleeUphill(); return false }
     if (!bot.entity.onGround) { await sleep(120); if (!bot.entity.onGround) return false }
     const feet = bot.entity.position.floored()
     const below = bot.blockAt(feet.offset(0, -1, 0))
@@ -659,6 +725,12 @@ class LavaBot {
       bot.setControlState('jump', true)
       const t0 = Date.now()
       while (bot.entity.position.y < startY + 1.1 && Date.now() - t0 < 900) await sleep(25)
+      // Belum cukup tinggi (kepala terbentur, terdorong, tersendat): blok akan menabrak badan sendiri
+      // dan ditolak server, jadi langkah ini dilewati saja.
+      if (bot.entity.position.y < startY + 1.0) {
+        this.stats.pillarJumpFails = (this.stats.pillarJumpFails || 0) + 1
+        return false
+      }
       await bot.placeBlock(below, new Vec3(0, 1, 0))
       this.stats.blocksPlaced++
       return true
