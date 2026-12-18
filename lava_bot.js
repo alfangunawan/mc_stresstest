@@ -32,6 +32,8 @@ const BOTS_PER_PROCESS = parseInt(arg('bots-per-process', '10'), 10)
 const START_ID = parseInt(arg('start-id', '0'), 10)
 const JOIN_DELAY_MS = Math.round(parseFloat(arg('join-delay', '4')) * 1000)
 const ENABLE_CHAT = arg('chat', 'false') === 'true'
+const DEBUG = process.argv.includes('--debug') // log semua paket saat login/configuration
+const JOIN_TIMEOUT_MS = 60000 // belum spawn sekian lama = tertahan, putus lalu coba lagi
 
 // ==== Tuning ====
 const TICK_MS = 400 // seberapa sering otak bot berpikir
@@ -111,6 +113,27 @@ class LavaBot {
 
   attach () {
     const bot = this.bot
+    const client = bot._client
+    const t0 = Date.now()
+    const since = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`
+    let spawned = false
+
+    // Jejak tahap koneksi supaya kelihatan bot tertahan di mana
+    client.on('connect', () => this.log(`tersambung TCP (${since()})`))
+    client.on('state', (state) => this.log(`tahap -> ${state} (${since()})`))
+    if (DEBUG) {
+      client.on('packet', (_data, meta) => {
+        if (meta.state !== 'play') this.log(`[debug] paket ${meta.state}/${meta.name}`)
+      })
+    }
+    bot.once('login', () => this.log(`login diterima server (${since()})`))
+    const joinWatchdog = setTimeout(() => {
+      if (spawned || this.stopped) return
+      this.log(`TERTAHAN: belum spawn setelah ${JOIN_TIMEOUT_MS / 1000}s, tahap terakhir: ${client.state}. Putus dan coba lagi.`)
+      try { client.end('join timeout') } catch {}
+    }, JOIN_TIMEOUT_MS)
+    bot.once('spawn', () => { spawned = true; clearTimeout(joinWatchdog) })
+    bot.once('end', () => clearTimeout(joinWatchdog))
 
     bot.once('spawn', () => {
       this.log('Successfully spawned')
@@ -164,11 +187,11 @@ class LavaBot {
       this.stats.kicks.push({ at: Date.now(), reason: text.slice(0, 300) })
       this.log(`kicked: ${text.slice(0, 160)}`)
     })
-    bot.on('error', (e) => this.log(`err ${e?.message || e}`))
-    bot.on('end', () => {
+    bot.on('error', (e) => this.log(`error: ${e?.message || e}`))
+    bot.on('end', (reason) => {
       this.writeStats()
       if (this.stopped) return
-      this.log(`disconnected, reconnect dalam ${RECONNECT_DELAY_MS / 1000}s`)
+      this.log(`terputus (${reason || 'tanpa alasan'}, tahap ${client.state}), reconnect dalam ${RECONNECT_DELAY_MS / 1000}s`)
       setTimeout(() => { if (!this.stopped) this.connect() }, RECONNECT_DELAY_MS)
     })
   }
