@@ -461,11 +461,26 @@ class EnhancedPerformanceTester:
                 pass
         if bots:
             agg = {'bots_with_stats': len(bots)}
-            for key in ('deaths', 'blocksPlaced', 'blocksDug', 'snowballs', 'pearls',
+            for key in ('deaths', 'blocksPlaced', 'pillarAttempts', 'blocksDug', 'snowballs', 'pearls',
                         'distance2D', 'uniqueChunks', 'connects'):
                 values = [b.get(key, 0) or 0 for b in bots]
                 if any(values):
                     agg[key] = round(sum(values), 1)
+            held = [b.get('maxBlocksHeld', 0) or 0 for b in bots]
+            if any(held):
+                agg['maxBlocksHeld_per_bot'] = held
+            errors = {}
+            for b in bots:
+                for msg, n in (b.get('pillarErrors') or {}).items():
+                    errors[msg] = errors.get(msg, 0) + n
+            if errors:
+                agg['pillar_errors'] = errors
+            deaths = [d for b in bots for d in (b.get('deathLog') or [])]
+            if deaths:
+                agg['deaths_in_round'] = sum(1 for d in deaths if d.get('inRound'))
+                agg['deaths_outside_round'] = sum(1 for d in deaths if not d.get('inRound'))
+                agg['death_samples'] = [{k: d.get(k) for k in ('inRound', 'y', 'lavaY', 'blocks')}
+                                        for d in deaths[:10]]
             kicks = [k['reason'] for b in bots for k in b.get('kicks', [])]
             if kicks:
                 agg['kicks'] = len(kicks)

@@ -37,7 +37,9 @@ const JOIN_TIMEOUT_MS = 60000 // belum spawn sekian lama = tertahan, putus lalu 
 
 // ==== Tuning ====
 const TICK_MS = 400 // seberapa sering otak bot berpikir
-const SAFE_HEIGHT = 3 // kaki harus minimal sekian blok di atas lava
+const SAFE_HEIGHT = 3 // di bawah ini = darurat (kaki terlalu dekat lava)
+const KEEP_HEIGHT = 6 // tiang terus dinaikkan supaya kaki minimal sekian blok di atas lava
+const GATHER_HEIGHT = 9 // masih boleh turun menggali selama kaki lebih dari sekian blok di atas lava
 const BLOCK_TARGET = 32 // stok blok yang dikumpulkan sebelum berhenti menggali
 const BORDER_MARGIN = 4 // jarak aman dari tepi zona
 const SNOWBALL_RANGE = 18
@@ -72,6 +74,10 @@ class LavaBot {
       deaths: 0,
       kicks: [],
       blocksPlaced: 0,
+      pillarAttempts: 0,
+      pillarErrors: {}, // pesan error -> jumlah, untuk diagnosis kalau tiang gagal
+      maxBlocksHeld: 0,
+      roundThinks: 0, // berapa kali bot berpikir dalam mode ronde
       blocksDug: 0,
       snowballs: 0,
       pearls: 0,
@@ -83,6 +89,7 @@ class LavaBot {
 
   resetRoundState () {
     this.lavaY = null
+    this.roundBar = false // boss bar ronde plugin terlihat = kita ada di world arena
     this.border = null // { x, z, size }
     this.busy = false
     this.lastSnowball = 0
@@ -151,6 +158,15 @@ class LavaBot {
 
     bot.on('death', () => {
       this.stats.deaths++
+      const p = bot.entity?.position
+      this.stats.deathLog = (this.stats.deathLog || []).slice(-9)
+      this.stats.deathLog.push({
+        at: Date.now(),
+        inRound: this.roundBar,
+        y: p ? Math.floor(p.y) : null,
+        lavaY: this.lavaY,
+        blocks: this.countBlocks()
+      })
       this.busy = false
       try { bot.pathfinder.setGoal(null) } catch {}
     })
@@ -159,12 +175,18 @@ class LavaBot {
     const readBar = (bar) => {
       const title = bar && bar.title ? bar.title.toString() : ''
       const m = title.match(/Lava(?: berhenti di)? Y=(-?\d+)/)
-      if (m) this.lavaY = parseInt(m[1], 10)
-      else if (/Lava muncul|Ronde mulai/.test(title)) this.lavaY = null
+      if (m) { this.lavaY = parseInt(m[1], 10); this.roundBar = true } else if (/Lava muncul|Ronde mulai|DIJEDA|Sudden death/.test(title)) {
+        this.roundBar = true
+        if (!/DIJEDA|Sudden death/.test(title)) this.lavaY = null
+      }
     }
     bot.on('bossBarCreated', readBar)
     bot.on('bossBarUpdated', readBar)
-    bot.on('bossBarDeleted', () => {})
+    // Plugin menyembunyikan boss bar lava saat pemain keluar dari world arena (mati, ke lobby)
+    bot.on('bossBarDeleted', (bar) => {
+      const title = bar && bar.title ? bar.title.toString() : ''
+      if (/Lava|Ronde mulai|DIJEDA|Sudden death/.test(title)) { this.roundBar = false; this.lavaY = null }
+    })
 
     // World border = zona
     const c = bot._client
@@ -180,7 +202,7 @@ class LavaBot {
     c.on('world_border_lerp_size', (p) => {
       this.border = { ...(this.border || { x: 0, z: 0 }), size: Math.min(p.oldDiameter, p.newDiameter) }
     })
-    bot.on('respawn', () => { this.lavaY = null })
+    bot.on('respawn', () => { this.lavaY = null; this.roundBar = false })
 
     bot.on('kicked', (reason) => {
       const text = typeof reason === 'string' ? reason : JSON.stringify(reason)
@@ -216,7 +238,12 @@ class LavaBot {
     this.stats.lastSeen = Date.now()
     const mode = bot.game?.gameMode
     if (mode === 'spectator') return
-    if (mode !== 'survival') return this.lobbyIdle()
+    // Ronde = survival DAN boss bar lava terlihat. Lobby server bisa juga survival (default game type),
+    // jadi gamemode saja tidak cukup: tanpa cek ini bot menggali/jalan di lobby (void) sebelum ronde mulai.
+    if (mode !== 'survival' || !this.roundBar) return this.lobbyIdle()
+    this.stats.roundThinks++
+    const held = this.countBlocks()
+    if (held > this.stats.maxBlocksHeld) this.stats.maxBlocksHeld = held
 
     const pos = bot.entity.position
     if (this.lavaY !== null) {
@@ -240,18 +267,22 @@ class LavaBot {
     // 3. Lempar snowball kalau ada target
     if (await this.throwSnowball()) return
 
-    // 4. Kumpulkan blok selama lava masih jauh
-    if (this.countBlocks() < BLOCK_TARGET && this.canStillGather()) return this.gatherBlock()
+    // 4. Jaga jarak di atas lava: naikkan tiang begitu lava mendekat
+    if (this.lavaY !== null && pos.y < this.lavaY + KEEP_HEIGHT && held > 0) return this.pillarUp()
 
-    // 5. Jaga jarak di atas lava, kalau tidak jalan-jalan kecil di zona
-    if (this.lavaY !== null && pos.y < this.lavaY + SAFE_HEIGHT + 3 && this.countBlocks() > 0) return this.pillarUp()
+    // 5. Kumpulkan blok selama lava masih jauh
+    if (held < BLOCK_TARGET && this.canStillGather()) return this.gatherBlock()
+
+    // 6. Sisanya jalan-jalan kecil di zona (di atas tiang: hanya menoleh)
     return this.wanderInZone(12)
   }
 
   // ==== Lobby ====
   async lobbyIdle () {
-    this.lavaY = null
-    if (Math.random() < 0.08) await this.wanderNear(6, 5000)
+    // Lobby bisa berupa pulau di world void: jangan jalan, cukup menoleh supaya tetap ada paket gerak
+    if (Math.random() < 0.15) {
+      try { await this.bot.look(Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.6, false) } catch {}
+    }
   }
 
   // ==== Lava ====
@@ -268,7 +299,7 @@ class LavaBot {
 
   canStillGather () {
     if (this.lavaY === null) return true
-    return this.bot.entity.position.y > this.lavaY + SAFE_HEIGHT + 4
+    return this.bot.entity.position.y > this.lavaY + GATHER_HEIGHT
   }
 
   countBlocks () {
@@ -292,21 +323,46 @@ class LavaBot {
       }
     }
 
-    const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
+    // Harus berdiri di tanah dan di tengah blok, kalau tidak blok baru menabrak badan sendiri
+    if (!bot.entity.onGround) return
+    const feet = bot.entity.position.floored()
+    const below = bot.blockAt(feet.offset(0, -1, 0))
     if (!below || below.boundingBox !== 'block') return
+    this.stats.pillarAttempts++
     try {
+      await this.centerOnBlock(feet)
       await bot.equip(item, 'hand')
       await bot.look(bot.entity.yaw, -Math.PI / 2, true)
       const startY = bot.entity.position.y
       bot.setControlState('jump', true)
       const t0 = Date.now()
-      while (bot.entity.position.y < startY + 1.0 && Date.now() - t0 < 900) await sleep(40)
+      while (bot.entity.position.y < startY + 1.1 && Date.now() - t0 < 900) await sleep(25)
       await bot.placeBlock(below, new Vec3(0, 1, 0))
       this.stats.blocksPlaced++
-    } catch {
+    } catch (e) {
+      const msg = String(e?.message || e).slice(0, 80)
+      this.stats.pillarErrors[msg] = (this.stats.pillarErrors[msg] || 0) + 1
     } finally {
       bot.setControlState('jump', false)
     }
+  }
+
+  async centerOnBlock (feet) {
+    const bot = this.bot
+    const cx = feet.x + 0.5
+    const cz = feet.z + 0.5
+    const t0 = Date.now()
+    while (Date.now() - t0 < 1200) {
+      const p = bot.entity.position
+      if (Math.abs(p.x - cx) < 0.2 && Math.abs(p.z - cz) < 0.2) break
+      await bot.lookAt(new Vec3(cx, p.y, cz), true)
+      bot.setControlState('forward', true)
+      bot.setControlState('sneak', true) // jangan sampai jatuh dari tepi
+      await sleep(50)
+      bot.setControlState('forward', false)
+    }
+    bot.setControlState('forward', false)
+    bot.setControlState('sneak', false)
   }
 
   async emergencyPearl () {
@@ -364,7 +420,7 @@ class LavaBot {
       z = Math.max(b.z - half, Math.min(b.z + half, z))
     }
     // Di atas tiang: jangan turun ke lava, cukup berputar
-    if (this.lavaY !== null && p.y < this.lavaY + SAFE_HEIGHT + 6) {
+    if (this.lavaY !== null && p.y < this.lavaY + GATHER_HEIGHT + 2) {
       await this.bot.look(Math.random() * Math.PI * 2, 0, false)
       return
     }
