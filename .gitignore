@@ -1,3 +1,3 @@
 node_modules/
 results/
-config.json
+config.json__pycache__/

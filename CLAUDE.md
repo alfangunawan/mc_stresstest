@@ -11,6 +11,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Run a specific scenario non-interactively**:  
   Edit `minecraft_tester.py` to call `tester.run_test("<scenario>")` directly, or modify the script to accept command-line arguments.
 
+- **Run a scenario without the menu**:  
+  `python minecraft_tester.py --scenario lava_heat30` (`--config` to pick another config file)
+
+- **Run lava bots manually (for debugging)**:  
+  `node lava_bot.js --host <host> --port <port> --bots-per-process 3 --version 1.21.8`
+
 - **Run a single real moving bot manually (for debugging)**:  
   `node wander_bot.js --host <host> --port <port> --username <name>`  
   Example: `node wander_bot.js --host basic-1.alstore.space --port 25641 --username W_Test01`
@@ -27,6 +33,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Project Structure & Architecture
 
 - **minecraft_tester.py** – Main orchestrator. Handles scenario selection, bot spawning (via `SequentialBotManager`), test timing, monitoring, and report generation. Uses `EnhancedPerformanceTester` to load configuration and execute tests.
+- **lava_bot.js** – Mineflayer bots that play the ALSTORE CUP "Lava is Rising" round (AlstoreLava plugin): gather dirt, pillar up as lava rises (lava Y parsed from the plugin boss bar), stay inside the world border (tracked from border packets), eat, throw snowballs/pearls. Behaviour switches on gamemode (survival = in round). Several bots per Node process. Stats to `results/bot_stats/LR_<id>.json`.
 - **wander_bot.js** – Mineflayer-based bot that connects to the Minecraft server, performs random walk with pathfinding to generate chunk load and world generation. Logs its own stats to `results/bot_stats/W_<id>.json` on disconnect.
 - **config.json** – Defines Minecraft server connection details (host, ports, RCON) and predefined test scenarios (quick, medium, heavy, extreme) with player count, duration, and description.
 - **results/** – Output folder:  
@@ -36,8 +43,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ### Key Classes (minecraft_tester.py)
 
-- `SequentialBotManager` – Spawns bots one‑by‑one with a configurable delay between each spawn. Designed for servers with very strict connection throttling. Each bot runs in its own Node process (`wander_bot.js`).
-- `EnhancedPerformanceTester` – Reads `config.json`, runs a selected scenario, manages the bot manager, and generates final reports.
+- `SequentialBotManager` – Spawns bots with a delay between each join; `bots_per_process` bots share one Node process. Stops bots by closing stdin (`--stdin-control`), then terminate.
+- `RconClient` / `ServerMonitor` – Dependency-free RCON; samples `tps`, `mspt`, `list` and (lava scenarios) `lava status` into `results/monitor_*.csv`.
+- `EnhancedPerformanceTester` – Reads `config.json`, picks the bot script from the scenario's `bot` field (`lava` or `wander`, default wander), runs the scenario, and writes `results/report_*.json`.
 
 ### Bot Behavior (wander_bot.js)
 
@@ -55,8 +63,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### Configuration Notes
 
 - The server must have `online-mode=false` and `enforce-secure-profile=false` in `server.properties`.
-- RCON should be enabled (`enable-rcon=true`) for real‑time TPS monitoring; if unavailable, the tester falls back to simulated TPS.
-- Adjust `bot_mode` in `config.json` (currently `"optimized"`); the orchestrator always uses sequential spawning regardless of this value (the variable is reserved for future extensions).
+- RCON should be enabled (`enable-rcon=true`) for TPS/MSPT monitoring; without it the test still runs but no server metrics are recorded.
+- `server.version` sets the bot protocol for lava bots (default 1.21.8; a 26.x server needs ViaVersion + ViaBackwards). For lava tests the AlstoreLava config needs `cup.enabled: false` and bots must not be op.
 
 ### Typical Workflow
 
