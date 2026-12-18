@@ -461,7 +461,7 @@ class EnhancedPerformanceTester:
                 pass
         if bots:
             agg = {'bots_with_stats': len(bots)}
-            for key in ('deaths', 'blocksPlaced', 'pillarAttempts', 'blocksDug', 'snowballs', 'pearls',
+            for key in ('deaths', 'blocksPlaced', 'pillarAttempts', 'blocksDug', 'snowballs', 'pearls', 'hits',
                         'distance2D', 'uniqueChunks', 'connects'):
                 values = [b.get(key, 0) or 0 for b in bots]
                 if any(values):
@@ -475,6 +475,13 @@ class EnhancedPerformanceTester:
                     errors[msg] = errors.get(msg, 0) + n
             if errors:
                 agg['pillar_errors'] = errors
+            drops = [d for b in bots for d in (b.get('disconnects') or [])]
+            if drops:
+                reasons = {}
+                for d in drops:
+                    key = f"{d.get('reason') or '-'} (tahap {d.get('state')}, sudah spawn: {d.get('spawned')})"
+                    reasons[key] = reasons.get(key, 0) + 1
+                agg['disconnect_reasons'] = reasons
             deaths = [d for b in bots for d in (b.get('deathLog') or [])]
             if deaths:
                 agg['deaths_in_round'] = sum(1 for d in deaths if d.get('inRound'))

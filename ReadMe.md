@@ -114,8 +114,8 @@ python minecraft_tester.py
 Skenario `lava_*` menjalankan `lava_bot.js`: bot yang bermain seperti peserta Floor is Lava di plugin AlstoreLava, supaya beban server mirip satu heat sungguhan (30 pemain di satu arena, isian lava per lapis, zona menyempit, teleport massal ke lobby).
 
 Perilaku bot (dibaca dari gamemode yang diatur plugin):
-- **Lobby (ADVENTURE):** sesekali jalan-jalan kecil.
-- **Ronde (SURVIVAL):** menggali tanah/pasir sampai punya ±32 blok, membangun tiang 1x1 saat lava mendekat (Y lava dibaca dari boss bar plugin), kembali ke dalam zona kalau di luar border, makan roti, melempar snowball ke pemain terdekat, dan melempar ender pearl ke tengah zona saat darurat tanpa blok. Bot tetap bisa mati kena lava, jadi eliminasi dan pindah ke lobby ikut teruji.
+- **Lobby (tanpa boss bar lava):** diam, hanya menoleh (lobby bisa berupa pulau di world void).
+- **Ronde (SURVIVAL + boss bar lava terlihat):** lari keliling zona (kadang mendekati pemain lain atau tanah tinggi), menggali sumur 1x1 lalu dindingnya untuk mengumpulkan blok, membangun tiang 1x1 (lebih awal kalau blok banyak, wajib saat lava dekat), memukul pemain yang menempel setelah PvP aktif, melempar snowball, pearl ke tanah tinggi, makan roti, dan kembali ke dalam zona. Tiap bot punya gaya acak (agresif/hati-hati, tinggi tiang). Bot tetap bisa mati kena lava, jadi eliminasi dan pindah ke lobby ikut teruji.
 - **Spectator:** diam.
 - Chat bot mati secara default (`--chat true` untuk menyalakan). Bot yang terputus otomatis masuk lagi setelah 15 detik.
 - 10 bot per proses Node (`bots_per_process`), jadi 30 bot cukup 3 proses.

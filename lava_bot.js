@@ -2,9 +2,11 @@
 //
 // Satu proses Node menjalankan beberapa bot (--bots-per-process) supaya 30 bot tetap ringan di laptop.
 // Perilaku bot mengikuti fase yang dikirim plugin lewat gamemode:
-//   ADVENTURE / lainnya  -> di lobby: jalan-jalan kecil supaya tetap ada gerakan
-//   SURVIVAL             -> ikut ronde: kumpulkan tanah, bangun tiang saat lava naik, tetap di dalam zona,
-//                           makan roti, lempar snowball ke pemain lain, ender pearl saat darurat
+//   lobby (tanpa boss bar lava) -> diam, hanya menoleh (lobby bisa di world void)
+//   ronde (survival + boss bar)  -> lari keliling zona, gali sumur 1x1 untuk blok, bangun tiang (lebih awal kalau
+//                                   blok banyak, wajib saat lava dekat), pukul pemain dekat, lempar snowball,
+//                                   pearl ke tanah tinggi, makan roti, tetap di dalam zona.
+//                                   Tiap bot punya gaya acak (agresif/hati-hati, tinggi tiang) supaya tidak seragam.
 //   SPECTATOR            -> sudah mati / menonton: diam
 //
 // Ketinggian lava dibaca dari boss bar plugin ("Lava Y=.."); zona dibaca dari paket world border.
@@ -36,14 +38,14 @@ const DEBUG = process.argv.includes('--debug') // log semua paket saat login/con
 const JOIN_TIMEOUT_MS = 60000 // belum spawn sekian lama = tertahan, putus lalu coba lagi
 
 // ==== Tuning ====
-const TICK_MS = 400 // seberapa sering otak bot berpikir
+const TICK_MS = 250 // seberapa sering otak bot berpikir
 const SAFE_HEIGHT = 3 // di bawah ini = darurat (kaki terlalu dekat lava)
 const KEEP_HEIGHT = 6 // tiang terus dinaikkan supaya kaki minimal sekian blok di atas lava
 const GATHER_HEIGHT = 9 // masih boleh turun menggali selama kaki lebih dari sekian blok di atas lava
 const BLOCK_TARGET = 32 // stok blok yang dikumpulkan sebelum berhenti menggali
 const BORDER_MARGIN = 4 // jarak aman dari tepi zona
-const SNOWBALL_RANGE = 18
-const SNOWBALL_COOLDOWN_MS = 4000
+const SNOWBALL_RANGE = 24
+const SNOWBALL_COOLDOWN_MS = 2500
 const RECONNECT_DELAY_MS = 15000
 
 const DIGGABLE = new Set([
@@ -67,6 +69,13 @@ class LavaBot {
     this.id = id
     this.username = `${PREFIX}${id}`.slice(0, 16)
     this.stopped = false
+    // Gaya bermain acak per bot supaya 30 bot tidak bergerak seragam
+    this.style = {
+      buildAt: 8 + Math.floor(Math.random() * 16), // mulai membangun tiang setelah punya sekian blok
+      keepHeight: 5 + Math.floor(Math.random() * 4), // jarak minimal kaki-lava
+      towerTarget: 8 + Math.floor(Math.random() * 8), // tinggi tiang di atas lava yang dikejar saat blok banyak
+      aggression: 0.3 + Math.random() * 0.7 // peluang memukul pemain yang dekat
+    }
     this.resetRoundState()
     this.stats = {
       username: this.username,
@@ -80,6 +89,8 @@ class LavaBot {
       roundThinks: 0, // berapa kali bot berpikir dalam mode ronde
       blocksDug: 0,
       snowballs: 0,
+      hits: 0,
+      disconnects: [],
       pearls: 0,
       maxHeightAboveLava: null,
       firstSpawn: null,
@@ -93,7 +104,10 @@ class LavaBot {
     this.border = null // { x, z, size }
     this.busy = false
     this.lastSnowball = 0
-    this.lastWanderGoal = 0
+    this.lastHit = 0
+    this.pvp = false
+    this.shaftDepth = 0
+    this.towerBaseY = null
   }
 
   log (msg) {
@@ -202,7 +216,10 @@ class LavaBot {
     c.on('world_border_lerp_size', (p) => {
       this.border = { ...(this.border || { x: 0, z: 0 }), size: Math.min(p.oldDiameter, p.newDiameter) }
     })
-    bot.on('respawn', () => { this.lavaY = null; this.roundBar = false })
+    // 'respawn' juga terkirim saat pindah world (lobby <-> arena); boss bar berikutnya menyalakan roundBar lagi
+    bot.on('respawn', () => {
+      this.lavaY = null; this.roundBar = false; this.pvp = false; this.shaftDepth = 0; this.towerBaseY = null
+    })
 
     bot.on('kicked', (reason) => {
       const text = typeof reason === 'string' ? reason : JSON.stringify(reason)
@@ -211,6 +228,10 @@ class LavaBot {
     })
     bot.on('error', (e) => this.log(`error: ${e?.message || e}`))
     bot.on('end', (reason) => {
+      if (!this.stopped) {
+        this.stats.disconnects = this.stats.disconnects.slice(-9)
+        this.stats.disconnects.push({ at: Date.now(), reason: String(reason || '').slice(0, 120), state: client.state, spawned })
+      }
       this.writeStats()
       if (this.stopped) return
       this.log(`terputus (${reason || 'tanpa alasan'}, tahap ${client.state}), reconnect dalam ${RECONNECT_DELAY_MS / 1000}s`)
@@ -241,48 +262,77 @@ class LavaBot {
     // Ronde = survival DAN boss bar lava terlihat. Lobby server bisa juga survival (default game type),
     // jadi gamemode saja tidak cukup: tanpa cek ini bot menggali/jalan di lobby (void) sebelum ronde mulai.
     if (mode !== 'survival' || !this.roundBar) return this.lobbyIdle()
+    if (!this.chunkLoadedBelow()) return // world arena belum termuat: jangan bergerak
     this.stats.roundThinks++
-    const held = this.countBlocks()
-    if (held > this.stats.maxBlocksHeld) this.stats.maxBlocksHeld = held
 
     const pos = bot.entity.position
+    const held = this.countBlocks()
+    if (held > this.stats.maxBlocksHeld) this.stats.maxBlocksHeld = held
     if (this.lavaY !== null) {
       const above = Math.floor(pos.y) - this.lavaY
       if (this.stats.maxHeightAboveLava === null || above > this.stats.maxHeightAboveLava) {
         this.stats.maxHeightAboveLava = above
       }
     }
+    this.noteItems()
 
     await this.eatIfHungry()
 
-    // 1. Bahaya lava: naik dulu
+    // 1. Darurat: lava terlalu dekat
     if (this.inLavaDanger()) {
-      if (this.countBlocks() > 0) return this.pillarUp()
+      if (held > 0) return this.pillarUp()
       return this.emergencyPearl()
     }
 
-    // 2. Di luar zona: kembali ke tengah
+    // 2. Di luar zona: kembali ke dalam (zona mengecil ikut menggeser pemain)
     if (this.outsideZone()) return this.walkToZone()
 
-    // 3. Lempar snowball kalau ada target
+    // 3. Bertarung: pukul pemain yang menempel, lempar snowball ke yang agak jauh
+    if (this.pvp && await this.meleeNearby()) return
     if (await this.throwSnowball()) return
 
-    // 4. Jaga jarak di atas lava: naikkan tiang begitu lava mendekat
-    if (this.lavaY !== null && pos.y < this.lavaY + KEEP_HEIGHT && held > 0) return this.pillarUp()
+    // 4. Tiang: jaga jarak dari lava, dan pemain yang sudah punya cukup blok mulai membangun lebih awal
+    const lavaGap = this.lavaY === null ? Infinity : pos.y - this.lavaY
+    if (held > 0 && (lavaGap < this.style.keepHeight || (held >= this.style.buildAt && lavaGap < this.style.towerTarget))) {
+      return this.pillarUp()
+    }
 
-    // 5. Kumpulkan blok selama lava masih jauh
-    if (held < BLOCK_TARGET && this.canStillGather()) return this.gatherBlock()
+    // 5. Kumpulkan blok: gali sumur 1x1 lalu dindingnya, seperti pemain
+    if (held < BLOCK_TARGET && this.canStillGather()) return this.gatherBlocks()
 
-    // 6. Sisanya jalan-jalan kecil di zona (di atas tiang: hanya menoleh)
-    return this.wanderInZone(12)
+    // 6. Di atas tiang: diam sambil mengawasi, sesekali pearl ke tiang/tanah tinggi lain
+    if (this.onTower()) return this.towerIdle()
+
+    // 7. Sisanya: jalan/lari aktif di dalam zona
+    return this.roam()
   }
 
   // ==== Lobby ====
   async lobbyIdle () {
     // Lobby bisa berupa pulau di world void: jangan jalan, cukup menoleh supaya tetap ada paket gerak
+    this.shaftDepth = 0
+    this.towerBaseY = null
+    this.chunkLoadedBelow()
     if (Math.random() < 0.15) {
       try { await this.bot.look(Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.6, false) } catch {}
     }
+  }
+
+  // Chunk di bawah kaki belum dikirim server = world masih termuat (baru join / baru teleport ke arena).
+  // Fisika dimatikan sementara supaya bot tidak jatuh menembus chunk kosong ke void.
+  chunkLoadedBelow () {
+    const bot = this.bot
+    const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
+    const loaded = below !== null
+    if (bot.physicsEnabled !== loaded) bot.physicsEnabled = loaded
+    return loaded
+  }
+
+  noteItems () {
+    // PvP aktif setelah item pertama dibagikan (pvp-grace-until-first-item)
+    if (this.pvp) return
+    const names = this.bot.inventory.items().map(i => i.name)
+    if (names.includes('snowball') || names.includes('ender_pearl') || names.includes('bread')) this.pvp = true
   }
 
   // ==== Lava ====
@@ -306,6 +356,10 @@ class LavaBot {
     return this.bot.inventory.items().filter(i => PLACEABLE.has(i.name)).reduce((a, i) => a + i.count, 0)
   }
 
+  onTower () {
+    return this.towerBaseY !== null && this.bot.entity.position.y >= this.towerBaseY + 2
+  }
+
   async pillarUp () {
     const bot = this.bot
     const item = bot.inventory.items().find(i => PLACEABLE.has(i.name))
@@ -313,7 +367,7 @@ class LavaBot {
     try { bot.pathfinder.setGoal(null) } catch {}
     bot.clearControlStates()
 
-    // Kepala terhalang daun/rumput: bersihkan dulu
+    // Kepala terhalang daun/rumput/tanah: bersihkan dulu (penting saat keluar dari sumur galian)
     const head = bot.blockAt(bot.entity.position.offset(0, 2, 0))
     if (head && head.boundingBox === 'block') {
       if (SOFT_HEADROOM.has(head.name) || DIGGABLE.has(head.name)) {
@@ -323,12 +377,12 @@ class LavaBot {
       }
     }
 
-    // Harus berdiri di tanah dan di tengah blok, kalau tidak blok baru menabrak badan sendiri
     if (!bot.entity.onGround) return
     const feet = bot.entity.position.floored()
     const below = bot.blockAt(feet.offset(0, -1, 0))
     if (!below || below.boundingBox !== 'block') return
     this.stats.pillarAttempts++
+    if (this.towerBaseY === null) this.towerBaseY = feet.y
     try {
       await this.centerOnBlock(feet)
       await bot.equip(item, 'hand')
@@ -340,8 +394,14 @@ class LavaBot {
       await bot.placeBlock(below, new Vec3(0, 1, 0))
       this.stats.blocksPlaced++
     } catch (e) {
-      const msg = String(e?.message || e).slice(0, 80)
-      this.stats.pillarErrors[msg] = (this.stats.pillarErrors[msg] || 0) + 1
+      // placeBlock bisa timeout menunggu konfirmasi walau blok sebenarnya terpasang
+      const placed = bot.blockAt(feet)
+      if (placed && placed.boundingBox === 'block') {
+        this.stats.blocksPlaced++
+      } else {
+        const msg = String(e?.message || e).slice(0, 80)
+        this.stats.pillarErrors[msg] = (this.stats.pillarErrors[msg] || 0) + 1
+      }
     } finally {
       bot.setControlState('jump', false)
     }
@@ -368,20 +428,59 @@ class LavaBot {
   async emergencyPearl () {
     const bot = this.bot
     const pearl = bot.inventory.items().find(i => i.name === 'ender_pearl')
-    if (!pearl) {
-      // Tidak ada apa-apa: lari ke arah blok tertinggi terdekat
-      return this.wanderNear(8, 3000)
-    }
-    const c = this.zoneCenter()
+    if (!pearl) return this.escapeUphill()
+    const target = this.findHighGround(24) || this.zoneCenter()
+    await this.throwPearlAt(target)
+  }
+
+  async throwPearlAt (target) {
+    const bot = this.bot
+    const pearl = bot.inventory.items().find(i => i.name === 'ender_pearl')
+    if (!pearl) return false
     const p = bot.entity.position
-    const yaw = Math.atan2(-(c.x - p.x), -(c.z - p.z))
+    const dx = target.x - p.x
+    const dz = target.z - p.z
+    const dist = Math.sqrt(dx * dx + dz * dz)
+    const yaw = Math.atan2(-dx, -dz)
+    // sudut kasar: makin jauh makin tinggi
+    const pitch = Math.min(0.8, 0.15 + dist / 60)
     try {
       await bot.equip(pearl, 'hand')
-      await bot.look(yaw, 0.5, true)
+      await bot.look(yaw, pitch, true)
       bot.activateItem()
       this.stats.pearls++
+      this.towerBaseY = null
       await sleep(1200)
-    } catch {}
+      return true
+    } catch { return false }
+  }
+
+  // Blok tertinggi di sekitar (permukaan), untuk lari atau pearl ke sana
+  findHighGround (radius) {
+    const bot = this.bot
+    const p = bot.entity.position
+    let best = null
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random() * Math.PI * 2
+      const r = 4 + Math.random() * radius
+      const x = Math.floor(p.x + Math.cos(a) * r)
+      const z = Math.floor(p.z + Math.sin(a) * r)
+      if (!this.insideZone(x, z)) continue
+      for (let y = Math.floor(p.y) + 12; y > Math.floor(p.y) - 6; y--) {
+        const b = bot.blockAt(new Vec3(x, y, z))
+        if (b && b.boundingBox === 'block' && b.name !== 'lava') {
+          if (!best || y > best.y) best = { x: x + 0.5, y: y + 1, z: z + 0.5 }
+          break
+        }
+      }
+    }
+    return best && best.y > p.y ? best : null
+  }
+
+  async escapeUphill () {
+    const hg = this.findHighGround(12)
+    if (hg) return this.gotoXZ(hg.x, hg.z, 1, 3000)
+    return this.wanderNear(6, 2500)
   }
 
   // ==== Zona ====
@@ -391,40 +490,77 @@ class LavaBot {
     return { x: b.x, z: b.z }
   }
 
-  outsideZone () {
+  insideZone (x, z, margin = BORDER_MARGIN) {
     const b = this.border
-    if (!b || b.size > 1e6) return false
+    if (!b || b.size > 1e6) return true
+    const half = Math.max(0.5, b.size / 2 - margin)
+    return Math.abs(x - b.x) <= half && Math.abs(z - b.z) <= half
+  }
+
+  outsideZone () {
     const p = this.bot.entity.position
-    const half = b.size / 2 - BORDER_MARGIN
-    if (half <= 1) return Math.abs(p.x - b.x) > 1 || Math.abs(p.z - b.z) > 1
-    return Math.abs(p.x - b.x) > half || Math.abs(p.z - b.z) > half
+    return !this.insideZone(p.x, p.z)
   }
 
   async walkToZone () {
     const c = this.zoneCenter()
     const b = this.border
     const r = Math.max(1, Math.min(10, b.size / 4))
+    this.towerBaseY = null
+    this.bot.setControlState('sprint', true)
     await this.gotoXZ(c.x + (Math.random() - 0.5) * r, c.z + (Math.random() - 0.5) * r, 2, 8000)
+    this.bot.setControlState('sprint', false)
   }
 
-  async wanderInZone (radius) {
-    if (Date.now() - this.lastWanderGoal < 3000) return
-    this.lastWanderGoal = Date.now()
-    const p = this.bot.entity.position
-    let x = p.x + (Math.random() - 0.5) * radius * 2
-    let z = p.z + (Math.random() - 0.5) * radius * 2
+  // Lari ke titik acak di zona, sesekali lompat, kadang mendekati pemain lain (seperti pemain mencari lawan/tanah tinggi)
+  async roam () {
+    const bot = this.bot
+    const p = bot.entity.position
+    let x, z
+    const other = this.nearestPlayer(40)
+    if (other && Math.random() < 0.35) {
+      x = other.position.x + (Math.random() - 0.5) * 6
+      z = other.position.z + (Math.random() - 0.5) * 6
+    } else {
+      const hg = Math.random() < 0.5 ? this.findHighGround(20) : null
+      const r = 10 + Math.random() * 20
+      const a = Math.random() * Math.PI * 2
+      x = hg ? hg.x : p.x + Math.cos(a) * r
+      z = hg ? hg.z : p.z + Math.sin(a) * r
+    }
     const b = this.border
     if (b && b.size < 1e6) {
       const half = Math.max(1, b.size / 2 - BORDER_MARGIN)
       x = Math.max(b.x - half, Math.min(b.x + half, x))
       z = Math.max(b.z - half, Math.min(b.z + half, z))
     }
-    // Di atas tiang: jangan turun ke lava, cukup berputar
-    if (this.lavaY !== null && p.y < this.lavaY + GATHER_HEIGHT + 2) {
-      await this.bot.look(Math.random() * Math.PI * 2, 0, false)
-      return
+    this.towerBaseY = null
+    this.shaftDepth = 0
+    bot.setControlState('sprint', true)
+    if (Math.random() < 0.5) bot.setControlState('jump', true)
+    await this.gotoXZ(x, z, 2, 4000 + Math.random() * 3000)
+    bot.setControlState('jump', false)
+    bot.setControlState('sprint', false)
+  }
+
+  async towerIdle () {
+    const bot = this.bot
+    // Sesekali pearl ke tanah/tiang lebih tinggi (pemain sering pindah tiang)
+    if (Math.random() < 0.02 && this.lavaY !== null) {
+      const hg = this.findHighGround(24)
+      if (hg && hg.y > bot.entity.position.y + 1) return this.throwPearlAt(hg)
     }
-    await this.gotoXZ(x, z, 2, 5000)
+    const other = this.nearestPlayer(32)
+    try {
+      if (other) await bot.lookAt(other.position.offset(0, 1.6, 0), false)
+      else await bot.look(Math.random() * Math.PI * 2, (Math.random() - 0.3) * 0.8, false)
+    } catch {}
+    if (Math.random() < 0.2) { // bergerak sedikit di atas tiang sambil sneak supaya tidak jatuh
+      bot.setControlState('sneak', true)
+      bot.setControlState(Math.random() < 0.5 ? 'left' : 'right', true)
+      await sleep(250)
+      bot.clearControlStates()
+    }
   }
 
   async wanderNear (radius, timeoutMs) {
@@ -449,25 +585,62 @@ class LavaBot {
   }
 
   // ==== Kumpul blok ====
-  async gatherBlock () {
+  // Cara pemain: gali lurus ke bawah 1x1 (blok jatuh ke kaki dan langsung terambil), lalu gali dinding
+  // sumur setinggi kaki dan kepala. Tanpa harus berjalan mengejar drop.
+  async gatherBlocks () {
     const bot = this.bot
-    const ids = [...DIGGABLE].map(n => bot.registry.blocksByName[n]?.id).filter(v => v !== undefined)
     const feet = bot.entity.position.floored()
-    const found = bot.findBlocks({ matching: ids, maxDistance: 5, count: 30 })
-      .filter(p => !(p.x === feet.x && p.z === feet.z)) // jangan gali pijakan sendiri
-      .filter(p => p.y >= feet.y - 1 && p.y <= feet.y + 1)
-    if (found.length === 0) return this.wanderInZone(8)
-    const target = bot.blockAt(found[Math.floor(Math.random() * Math.min(5, found.length))])
-    if (!target) return
-    try {
-      if (bot.entity.position.distanceTo(target.position.offset(0.5, 0.5, 0.5)) > 4.2) {
-        await this.gotoXZ(target.position.x + 0.5, target.position.z + 0.5, 2, 4000)
+    const isLiquid = (b) => !b || b.name === 'lava' || b.name === 'water' || b.name === 'air' || b.name === 'cave_air'
+
+    // a) gali ke bawah sampai 3 blok, kalau aman (di bawahnya padat, bukan gua/cairan, dan lava masih jauh)
+    if (this.shaftDepth < 3 && bot.entity.onGround) {
+      const below = bot.blockAt(feet.offset(0, -1, 0))
+      const below2 = bot.blockAt(feet.offset(0, -2, 0))
+      const lavaOk = this.lavaY === null || feet.y - 1 > this.lavaY + GATHER_HEIGHT
+      if (below && DIGGABLE.has(below.name) && !isLiquid(below2) && lavaOk) {
+        try {
+          await bot.look(bot.entity.yaw, -Math.PI / 2, true)
+          await bot.dig(below, true)
+          this.stats.blocksDug++
+          this.shaftDepth++
+          await sleep(300)
+          return
+        } catch {}
       }
-      await bot.dig(target, true)
-      this.stats.blocksDug++
-      // ambil drop
-      await this.gotoXZ(target.position.x + 0.5, target.position.z + 0.5, 0, 1500)
-    } catch {}
+    }
+
+    // b) gali dinding di sekitar kaki/kepala (drop jatuh di sel kita)
+    const sides = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+    for (const dy of [0, 1]) {
+      for (const [dx, dz] of sides.sort(() => Math.random() - 0.5)) {
+        const b = bot.blockAt(feet.offset(dx, dy, dz))
+        if (!b || !DIGGABLE.has(b.name)) continue
+        const behind = bot.blockAt(feet.offset(dx * 2, dy, dz * 2))
+        if (behind && (behind.name === 'lava' || behind.name === 'water')) continue
+        try {
+          await bot.dig(b, true)
+          this.stats.blocksDug++
+          await sleep(150)
+          return
+        } catch {}
+      }
+    }
+
+    // c) tidak ada yang bisa digali di sini: pindah tempat dan mulai sumur baru
+    this.shaftDepth = 0
+    if (this.inShaft()) return this.pillarUp() // keluar dari sumur dulu
+    return this.roam()
+  }
+
+  inShaft () {
+    const bot = this.bot
+    const feet = bot.entity.position.floored()
+    let walls = 0
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const b = bot.blockAt(feet.offset(dx, 1, dz))
+      if (b && b.boundingBox === 'block') walls++
+    }
+    return walls >= 3
   }
 
   // ==== Makan & PvP ====
@@ -482,19 +655,47 @@ class LavaBot {
     } catch {}
   }
 
+  nearestPlayer (range) {
+    const bot = this.bot
+    const me = bot.entity.position
+    return Object.values(bot.entities)
+      .filter(e => e.type === 'player' && e !== bot.entity && e.position.distanceTo(me) < range)
+      .sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))[0]
+  }
+
+  // Pukul pemain yang dekat (dorong dari tiang), sambil strafe seperti pemain
+  async meleeNearby () {
+    const bot = this.bot
+    if (Date.now() - this.lastHit < 550) return false
+    const target = this.nearestPlayer(this.style.aggression > 0.5 ? 3.4 : 3.0)
+    if (!target || Math.random() > this.style.aggression) return false
+    this.lastHit = Date.now()
+    try {
+      await bot.lookAt(target.position.offset(0, 1.2, 0), true)
+      bot.attack(target)
+      this.stats.hits++
+      if (!this.onTower()) {
+        const dir = Math.random() < 0.5 ? 'left' : 'right'
+        bot.setControlState(dir, true)
+        bot.setControlState('jump', Math.random() < 0.4)
+        await sleep(200)
+        bot.setControlState(dir, false)
+        bot.setControlState('jump', false)
+      }
+      return true
+    } catch { return false }
+  }
+
   async throwSnowball () {
     const bot = this.bot
     if (Date.now() - this.lastSnowball < SNOWBALL_COOLDOWN_MS) return false
     const ball = bot.inventory.items().find(i => i.name === 'snowball')
     if (!ball) return false
-    const me = bot.entity.position
-    const target = Object.values(bot.entities)
-      .filter(e => e.type === 'player' && e !== bot.entity && e.position.distanceTo(me) < SNOWBALL_RANGE)
-      .sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))[0]
-    if (!target) return false
+    const target = this.nearestPlayer(SNOWBALL_RANGE)
+    if (!target || target.position.distanceTo(bot.entity.position) < 3) return false
     this.lastSnowball = Date.now()
     try {
-      const d = target.position.distanceTo(me)
+      const d = target.position.distanceTo(bot.entity.position)
       await bot.equip(ball, 'hand')
       await bot.lookAt(target.position.offset(0, 1.4 + d * 0.06, 0), true)
       bot.activateItem()
