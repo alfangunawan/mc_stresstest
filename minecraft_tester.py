@@ -488,10 +488,24 @@ class EnhancedPerformanceTester:
                 agg['deaths_outside_round'] = sum(1 for d in deaths if not d.get('inRound'))
                 agg['death_samples'] = [{k: d.get(k) for k in ('inRound', 'y', 'lavaY', 'blocks')}
                                         for d in deaths[:10]]
-            kicks = [k['reason'] for b in bots for k in b.get('kicks', [])]
+            kicks = [k for b in bots for k in b.get('kicks', [])]
             if kicks:
                 agg['kicks'] = len(kicks)
-                agg['kick_reasons'] = sorted(set(kicks))[:10]
+                counts = {}
+                for k in kicks:
+                    key = k.get('key') or k.get('reason') or '-'
+                    counts[key] = counts.get(key, 0) + 1
+                agg['kick_reasons'] = counts
+                ctx = ('key', 'inRound', 'roundSec', 'act', 'mode', 'onGround', 'physics', 'y',
+                       'msSinceTeleport', 'msSinceDeath')
+                agg['kick_samples'] = [{c: k.get(c) for c in ctx} for k in kicks[:20]]
+            for field in ('pillarJumpFails', 'badMovePackets', 'sinkTicks', 'forcedMoves'):
+                total = sum(b.get(field) or 0 for b in bots)
+                if total:
+                    agg[field] = total
+            bad = [b['badMoveSample'] for b in bots if b.get('badMoveSample')]
+            if bad:
+                agg['bad_move_samples'] = bad[:5]
             report['bots'] = agg
 
         os.makedirs('results', exist_ok=True)
