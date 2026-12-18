@@ -114,8 +114,15 @@ python minecraft_tester.py
 Skenario `lava_*` menjalankan `lava_bot.js`: bot yang bermain seperti peserta Floor is Lava di plugin AlstoreLava, supaya beban server mirip satu heat sungguhan (30 pemain di satu arena, isian lava per lapis, zona menyempit, teleport massal ke lobby).
 
 Perilaku bot (dibaca dari gamemode yang diatur plugin):
-- **Lobby (tanpa boss bar lava):** diam, hanya menoleh (lobby bisa berupa pulau di world void).
-- **Ronde (SURVIVAL + boss bar lava terlihat):** lari keliling zona (kadang mendekati pemain lain atau tanah tinggi), menggali sumur 1x1 lalu dindingnya untuk mengumpulkan blok, membangun tiang 1x1 (lebih awal kalau blok banyak, wajib saat lava dekat), memukul pemain yang menempel setelah PvP aktif, melempar snowball, pearl ke tanah tinggi, makan roti, dan kembali ke dalam zona. Tiap bot punya gaya acak (agresif/hati-hati, tinggi tiang). Bot tetap bisa mati kena lava, jadi eliminasi dan pindah ke lobby ikut teruji.
+- **Lobby (tanpa boss bar lava):** jalan-jalan kecil di sekitar titik awal, menoleh, sesekali lompat atau mengayun tangan. Bot hanya melangkah ke sel yang ada lantainya, jadi aman di lobby world void.
+- **Ronde (SURVIVAL + boss bar lava terlihat):**
+  - lari/sprint-jump keliling zona, ke tanah tinggi, atau mendekati pemain lain, diselingi berhenti sebentar melihat sekitar;
+  - mengumpulkan blok dengan membuat parit (turun 1-2 blok, gali ke depan, melangkah masuk), belasan blok per sesi lalu pindah;
+  - membangun tiang beberapa blok sekaligus saat lava mendekat, di atas tiang mengawasi lawan dan jongkok-berdiri;
+  - setelah item pertama dibagikan: mengejar lawan, memukul sambil strafe, melempar snowball, membalas atau kabur saat dipukul, pearl ke tanah tinggi;
+  - makan roti, kembali ke dalam zona, dan tetap bisa mati kena lava atau dipukul jatuh.
+  - Tiap bot punya gaya acak (agresif/hati-hati, rajin gali, suka lompat) supaya 30 bot tidak seragam.
+- **Gerak tanpa pathfinder:** bot dikemudikan langsung tiap tick fisika (menoleh bertahap, lompat di undakan, berhenti di tepi jurang/lava). Pathfinding A* sebelumnya membuat 10 bot dalam satu proses bergerak patah-patah.
 - **Spectator:** diam.
 - Chat bot mati secara default (`--chat true` untuk menyalakan). Bot yang terputus otomatis masuk lagi setelah 15 detik.
 - 10 bot per proses Node (`bots_per_process`), jadi 30 bot cukup 3 proses.

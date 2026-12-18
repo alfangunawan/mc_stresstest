@@ -34,6 +34,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **minecraft_tester.py** – Main orchestrator. Handles scenario selection, bot spawning (via `SequentialBotManager`), test timing, monitoring, and report generation. Uses `EnhancedPerformanceTester` to load configuration and execute tests.
 - **lava_bot.js** – Mineflayer bots that play the ALSTORE CUP "Lava is Rising" round (AlstoreLava plugin): gather dirt, pillar up as lava rises (lava Y parsed from the plugin boss bar), stay inside the world border (tracked from border packets), eat, throw snowballs/pearls. Behaviour switches on gamemode (survival = in round). Several bots per Node process. Stats to `results/bot_stats/LR_<id>.json`.
+  - No pathfinder in `lava_bot.js`: `motorTick()` (every physics tick) steers toward `this.nav` with terrain probes; `think()` (~150 ms) only picks goals. Round is detected by survival + plugin boss bar.
+  - Local testing without Paper: run a `flying-squid` server (1.21.4) and `node lava_bot.js --version 1.21.4 --sim-round 10:8 --trace` (simulated lava Y start:seconds per layer). flying-squid does not spawn other players as player entities, so PvP cannot be exercised there without patching `nearestPlayer`.
 - **wander_bot.js** – Mineflayer-based bot that connects to the Minecraft server, performs random walk with pathfinding to generate chunk load and world generation. Logs its own stats to `results/bot_stats/W_<id>.json` on disconnect.
 - **config.json** – Defines Minecraft server connection details (host, ports, RCON) and predefined test scenarios (quick, medium, heavy, extreme) with player count, duration, and description.
 - **results/** – Output folder:  
