@@ -109,6 +109,54 @@ Menjalankan orchestrator langsung:
 python minecraft_tester.py
 ```
 
+## Mode Lava is Rising (ALSTORE CUP)
+
+Skenario `lava_*` menjalankan `lava_bot.js`: bot yang bermain seperti peserta Floor is Lava di plugin AlstoreLava, supaya beban server mirip satu heat sungguhan (30 pemain di satu arena, isian lava per lapis, zona menyempit, teleport massal ke lobby).
+
+Perilaku bot (dibaca dari gamemode yang diatur plugin):
+- **Lobby (ADVENTURE):** sesekali jalan-jalan kecil.
+- **Ronde (SURVIVAL):** menggali tanah/pasir sampai punya ±32 blok, membangun tiang 1x1 saat lava mendekat (Y lava dibaca dari boss bar plugin), kembali ke dalam zona kalau di luar border, makan roti, melempar snowball ke pemain terdekat, dan melempar ender pearl ke tengah zona saat darurat tanpa blok. Bot tetap bisa mati kena lava, jadi eliminasi dan pindah ke lobby ikut teruji.
+- **Spectator:** diam.
+- Chat bot mati secara default (`--chat true` untuk menyalakan). Bot yang terputus otomatis masuk lagi setelah 15 detik.
+- 10 bot per proses Node (`bots_per_process`), jadi 30 bot cukup 3 proses.
+
+### Persiapan server uji
+
+Pakai **salinan** server event, jangan server event itu sendiri.
+
+1. `server.properties`: `online-mode=false`, `enforce-secure-profile=false`, `enable-rcon=true`, `rcon.port`, `rcon.password`.
+2. `bukkit.yml`: `settings.connection-throttle: -1`.
+3. Paper 26.3 + AlstoreLava + Chunky + **ViaVersion + ViaBackwards** (bot memakai protokol 1.21.8, atur lewat `server.version` di `config.json`).
+4. Config AlstoreLava: `cup.enabled: false` (bot tidak terdaftar di bot Discord) dan `debug.solo-test: false`. Siapkan stok world: `/lava world prepare kualifikasi 2`.
+5. **Jangan op bot.** Pemain dengan permission `alstorelava.referee` dihitung staff dan tidak ikut ronde.
+
+### Menjalankan
+
+```bash
+npm install
+cp config.json.example config.json   # isi host, port, rcon
+python minecraft_tester.py --scenario lava_heat30
+```
+
+Skenario: `lava_smoke` (6 bot, uji coba), `lava_heat30` (30 bot, heat kualifikasi), `lava_final15` (15 bot, final). Durasi `0` = berjalan sampai Ctrl+C.
+
+Setelah semua bot masuk (±2 menit untuk 30 bot), dari console server:
+
+```
+/lava start kualifikasi      (atau /lava start final)
+/lava speed 4                (opsional: ronde 40 menit selesai ±10 menit)
+```
+
+Tekan Ctrl+C setelah ronde selesai dan bot kembali ke lobby.
+
+### Hasil
+
+- `results/monitor_<skenario>_<waktu>.csv`: tiap 5 detik lewat RCON: TPS 1 menit, MSPT rata-rata dan puncak 5 detik (`tps`, `mspt` Paper), jumlah pemain, serta dari `/lava status`: Y lava, sisa pemain, waktu ronde, dan **lapis tertunda** (lapis lava yang belum selesai diisi; kalau naik terus, `performance.blocks-per-tick` / `layer-fill-seconds` perlu disetel).
+- `results/report_<skenario>_<waktu>.json`: ringkasan: TPS rata-rata/terendah, MSPT terburuk, jumlah sampel di atas 50 ms, Y lava dengan MSPT terberat, serta total kematian, blok dipasang/digali, snowball, pearl, dan alasan kick bot.
+- `results/bot_stats/LR_<n>.json`: statistik per bot.
+
+Patokan: MSPT di bawah 50 ms = server masih 20 TPS. Di atas itu pemain mulai merasakan lag.
+
 ## Perilaku Bot Real (Mineflayer)
 
 - Otentikasi: offline.

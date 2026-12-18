@@ -1,346 +1,533 @@
+import argparse
 import asyncio
-import json
-import time
-import os
+import csv
 import glob
-import threading
+import json
+import math
+import os
+import re
+import socket
+import struct
 import subprocess
+import sys
+import threading
+import time
 from datetime import datetime, timedelta
 
 
+# ---------------------------------------------------------------------------
+# RCON (tanpa dependency tambahan)
+# ---------------------------------------------------------------------------
+
+class RconClient:
+    """Klien RCON Minecraft minimal (protokol Source RCON)."""
+
+    AUTH = 3
+    COMMAND = 2
+
+    def __init__(self, host, port, password, timeout=5.0):
+        self.host = host
+        self.port = int(port)
+        self.password = password
+        self.timeout = timeout
+        self.sock = None
+        self.req_id = 0
+
+    def connect(self):
+        self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        self._send(self.AUTH, self.password)
+        rid, _ = self._recv()
+        if rid == -1:
+            self.close()
+            raise PermissionError("Password RCON salah")
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+
+    def command(self, cmd):
+        if self.sock is None:
+            self.connect()
+        self._send(self.COMMAND, cmd)
+        _, body = self._recv()
+        return body
+
+    def _send(self, kind, body):
+        self.req_id += 1
+        payload = struct.pack('<ii', self.req_id, kind) + body.encode('utf-8') + b'\x00\x00'
+        self.sock.sendall(struct.pack('<i', len(payload)) + payload)
+
+    def _recv_exact(self, n):
+        data = b''
+        while len(data) < n:
+            chunk = self.sock.recv(n - len(data))
+            if not chunk:
+                raise ConnectionError("RCON terputus")
+            data += chunk
+        return data
+
+    def _recv(self):
+        (length,) = struct.unpack('<i', self._recv_exact(4))
+        data = self._recv_exact(length)
+        rid, _kind = struct.unpack('<ii', data[:8])
+        return rid, data[8:-2].decode('utf-8', errors='replace')
+
+
+COLOR_CODES = re.compile(r'§.')
+NUMBER = r'\*?(\d+(?:\.\d+)?)'
+
+
+def strip_colors(text):
+    return COLOR_CODES.sub('', text or '')
+
+
+def parse_tps(text):
+    """Paper: 'TPS from last 1m, 5m, 15m: 20.0, 20.0, 20.0' -> 20.0 (1m)."""
+    m = re.search(r'TPS from last[^:]*:\s*' + NUMBER, strip_colors(text))
+    return float(m.group(1)) if m else None
+
+
+def parse_mspt(text):
+    """Paper: 'Server tick times (avg/min/max) from last 5s, 10s, 1m:\n◴ 1.2/0.8/3.4, ...' -> (avg, max) 5s."""
+    m = re.search(r'(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)', strip_colors(text))
+    return (float(m.group(1)), float(m.group(3))) if m else (None, None)
+
+
+def parse_players(text):
+    m = re.search(r'There are (\d+)', strip_colors(text))
+    return int(m.group(1)) if m else None
+
+
+def parse_lava_status(text):
+    """Baris dari /lava status plugin AlstoreLava."""
+    t = strip_colors(text)
+    out = {'lava_y': None, 'alive': None, 'deferred_layers': None, 'round_seconds': None}
+    m = re.search(r'Lava: Y=(-?\d+)', t)
+    if m:
+        out['lava_y'] = int(m.group(1))
+    m = re.search(r'Sisa pemain reguler: (\d+)', t)
+    if m:
+        out['alive'] = int(m.group(1))
+    m = re.search(r'lapis tertunda: (\d+)', t)
+    if m:
+        out['deferred_layers'] = int(m.group(1))
+    m = re.search(r'Waktu ronde: (\d+) detik', t)
+    if m:
+        out['round_seconds'] = int(m.group(1))
+    return out
+
+
+class ServerMonitor:
+    """Mencatat TPS, MSPT, jumlah pemain, dan status ronde lava ke CSV tiap beberapa detik."""
+
+    FIELDS = ['time', 'elapsed_s', 'tps_1m', 'mspt_avg_5s', 'mspt_max_5s', 'players',
+              'lava_y', 'alive', 'deferred_layers', 'round_seconds']
+
+    def __init__(self, server_cfg, csv_path, interval=5.0, lava_status=True):
+        self.cfg = server_cfg
+        self.csv_path = csv_path
+        self.interval = interval
+        self.lava_status = lava_status
+        self.rows = []
+        self.ok = False
+        self._stop = threading.Event()
+        self._thread = None
+        self.rcon = None
+
+    def start(self):
+        if not self.cfg.get('rcon_port') or not self.cfg.get('rcon_password'):
+            print("[monitor] RCON tidak diatur di config.json -> TPS tidak dicatat")
+            return
+        self.rcon = RconClient(self.cfg.get('rcon_host', self.cfg['host']),
+                               self.cfg['rcon_port'], self.cfg['rcon_password'])
+        try:
+            self.rcon.connect()
+            self.ok = True
+            print(f"[monitor] RCON tersambung, mencatat tiap {self.interval:.0f} detik ke {self.csv_path}")
+        except Exception as e:
+            print(f"[monitor] RCON gagal ({e}) -> TPS tidak dicatat")
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=self.interval + 5)
+        if self.rcon:
+            self.rcon.close()
+
+    def _cmd(self, cmd):
+        try:
+            return self.rcon.command(cmd)
+        except Exception:
+            # sambung ulang sekali
+            try:
+                self.rcon.close()
+                self.rcon.connect()
+                return self.rcon.command(cmd)
+            except Exception:
+                return ''
+
+    def _run(self):
+        start = time.time()
+        os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
+        with open(self.csv_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=self.FIELDS)
+            writer.writeheader()
+            while not self._stop.is_set():
+                row = {'time': datetime.now().strftime('%H:%M:%S'),
+                       'elapsed_s': int(time.time() - start)}
+                row['tps_1m'] = parse_tps(self._cmd('tps'))
+                row['mspt_avg_5s'], row['mspt_max_5s'] = parse_mspt(self._cmd('mspt'))
+                row['players'] = parse_players(self._cmd('list'))
+                if self.lava_status:
+                    row.update(parse_lava_status(self._cmd('lava status')))
+                writer.writerow(row)
+                f.flush()
+                self.rows.append(row)
+                self._stop.wait(self.interval)
+
+    def summary(self):
+        def vals(key):
+            return [r[key] for r in self.rows if r.get(key) is not None]
+        tps = vals('tps_1m')
+        mspt = vals('mspt_avg_5s')
+        mspt_max = vals('mspt_max_5s')
+        deferred = vals('deferred_layers')
+        out = {'samples': len(self.rows)}
+        if tps:
+            out.update(avg_tps=round(sum(tps) / len(tps), 2), min_tps=min(tps))
+        if mspt:
+            out.update(avg_mspt=round(sum(mspt) / len(mspt), 2), worst_mspt_avg=max(mspt))
+            out['samples_over_50mspt'] = sum(1 for v in mspt if v > 50)
+        if mspt_max:
+            out['worst_mspt_spike'] = max(mspt_max)
+        if deferred:
+            out['max_deferred_layers'] = max(deferred)
+        # MSPT terburuk per Y lava: menunjukkan lapis mana yang paling berat
+        worst_by_y = {}
+        for r in self.rows:
+            if r.get('lava_y') is not None and r.get('mspt_avg_5s') is not None:
+                worst_by_y[r['lava_y']] = max(worst_by_y.get(r['lava_y'], 0), r['mspt_avg_5s'])
+        if worst_by_y:
+            top = sorted(worst_by_y.items(), key=lambda kv: -kv[1])[:5]
+            out['heaviest_lava_y'] = [{'lava_y': y, 'mspt': m} for y, m in top]
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Bot
+# ---------------------------------------------------------------------------
+
 class SequentialBotManager:
     """
-    Ultra-conservative sequential bot spawning
-    For servers with VERY strict connection throttle
+    Menyalakan bot berurutan dengan jeda per bot supaya tidak kena connection throttle.
+    Beberapa bot bisa berjalan dalam satu proses Node (bots_per_process) supaya hemat RAM.
     """
-    
-    def __init__(self, server_host, server_port, node_path="node", 
-                 script="wander_bot.js", prefix="W_"):
+
+    def __init__(self, server_host, server_port, node_path="node", script="wander_bot.js",
+                 prefix="W_", version=None, extra_args=None):
         self.server_host = server_host
         self.server_port = server_port
         self.node_path = node_path
         self.script = script
         self.prefix = prefix
+        self.version = version
+        self.extra_args = extra_args or []
         self.procs = []
 
-    def spawn_sequential(self, total_bots: int, delay_per_bot: float = 15.0):
-        """
-        Spawn bots one by one with long delay
-        Most conservative approach for strict throttle
-        
-        Args:
-            total_bots: Total bots to spawn
-            delay_per_bot: Delay between each bot (15-20s recommended)
-        """
-        print(f"\n{'='*60}")
-        print(f"SEQUENTIAL BOT SPAWNING (ULTRA CONSERVATIVE)")
-        print(f"{'='*60}")
-        print(f"Total bots:           {total_bots}")
-        print(f"Delay per bot:        {delay_per_bot}s")
-        print(f"Estimated time:       ~{(total_bots * delay_per_bot) / 60:.1f} minutes")
-        print(f"Server throttle:      VERY STRICT")
-        print(f"{'='*60}\n")
-        
-        spawned_count = 0
-        
-        for bot_id in range(total_bots):
-            proc = self._spawn_single_bot(bot_id)
-            
+    def spawn_sequential(self, total_bots, delay_per_bot=6.0, bots_per_process=1):
+        bots_per_process = max(1, int(bots_per_process))
+        n_procs = math.ceil(total_bots / bots_per_process)
+        print(f"\n{'=' * 60}")
+        print("MENYALAKAN BOT")
+        print(f"{'=' * 60}")
+        print(f"Script:               {self.script}")
+        print(f"Total bot:            {total_bots} ({n_procs} proses x {bots_per_process} bot)")
+        print(f"Jeda per bot:         {delay_per_bot}s")
+        print(f"Perkiraan waktu join: ~{(total_bots * delay_per_bot) / 60:.1f} menit")
+        print(f"{'=' * 60}\n")
+
+        spawned = 0
+        next_id = 0
+        for idx in range(n_procs):
+            count = min(bots_per_process, total_bots - next_id)
+            proc = self._spawn_process(next_id, count, delay_per_bot)
             if proc:
                 self.procs.append(proc)
-                spawned_count += 1
-                print(f"  [{bot_id + 1}/{total_bots}] W_{bot_id} spawning...")
-            else:
-                print(f"  [{bot_id + 1}/{total_bots}] W_{bot_id} FAILED to spawn")
-            
-            # Critical: Long delay between each bot
-            if bot_id < total_bots - 1:
-                remaining = total_bots - bot_id - 1
-                eta_min = (remaining * delay_per_bot) / 60
-                print(f"      >> Waiting {delay_per_bot}s... (ETA: {eta_min:.1f} min)\n")
-                time.sleep(delay_per_bot)
-        
-        print(f"\n{'='*60}")
-        print(f"SPAWNING COMPLETE")
-        print(f"{'='*60}")
-        print(f"Total bots spawned:   {spawned_count}/{total_bots}")
-        print(f"Success rate:         {spawned_count/total_bots*100:.1f}%")
-        print(f"{'='*60}\n")
-        
-        print(">> Waiting 20s for stabilization...")
+                spawned += count
+                print(f"  [proses {idx + 1}/{n_procs}] {self.prefix}{next_id}..{self.prefix}{next_id + count - 1} mulai join")
+            next_id += count
+            # proses berikutnya mulai setelah semua bot proses ini selesai join
+            if idx < n_procs - 1:
+                time.sleep(count * delay_per_bot)
+
+        print(f"\nSemua proses berjalan ({spawned}/{total_bots} bot). Menunggu 20 detik untuk stabil...")
         time.sleep(20)
-        
-        return spawned_count
+        return spawned
 
-    def _spawn_single_bot(self, bot_id: int):
-        """Spawn a single bot (1 bot = 1 process)"""
-        cmd = [
-            self.node_path, self.script,
-            "--host", str(self.server_host),
-            "--port", str(self.server_port),
-            "--bots-per-process", "1",
-            "--start-id", str(bot_id),
-        ]
-
+    def _spawn_process(self, start_id, count, delay_per_bot):
+        cmd = [self.node_path, self.script,
+               "--host", str(self.server_host),
+               "--port", str(self.server_port),
+               "--bots-per-process", str(count),
+               "--start-id", str(start_id),
+               "--join-delay", str(delay_per_bot),
+               "--prefix", self.prefix,
+               "--stdin-control"]
+        if self.version:
+            cmd += ["--version", str(self.version)]
+        cmd += self.extra_args
         try:
             env = os.environ.copy()
-            env['NODE_OPTIONS'] = '--max-old-space-size=256'
-            
-            p = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
-                env=env,
-                bufsize=1
-            )
-
-            threading.Thread(
-                target=self._log_output,
-                args=(p, bot_id),
-                daemon=True
-            ).start()
-            
+            env['NODE_OPTIONS'] = f'--max-old-space-size={256 + 64 * count}'
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+                                 errors='replace', env=env, bufsize=1)
+            threading.Thread(target=self._log_output, args=(p,), daemon=True).start()
             return p
-            
         except Exception as e:
-            print(f"      XX Failed: {e}")
+            print(f"      XX Gagal menjalankan node: {e}")
             return None
 
-    def _log_output(self, proc, bot_id):
-        """Log bot output"""
+    def _log_output(self, proc):
         try:
             for line in proc.stdout:
-                line_stripped = line.strip()
-                if line_stripped:
-                    line_clean = ''.join(c if ord(c) < 128 else '' for c in line_stripped)
-                    
-                    if not line_clean:
-                        continue
-                    
-                    if 'Successfully spawned' in line_clean:
-                        print(f"      [W_{bot_id}] ✓ Connected!")
-                    elif 'throttled' in line_clean.lower():
-                        print(f"      [W_{bot_id}] ✗ THROTTLED")
-                    elif 'ECONNRESET' in line_clean:
-                        print(f"      [W_{bot_id}] ✗ RESET")
-        except:
+                line = ''.join(c if ord(c) < 128 else '' for c in line.strip())
+                if not line:
+                    continue
+                low = line.lower()
+                if 'successfully spawned' in low:
+                    print(f"      {line.split(']')[0]}] OK masuk server")
+                elif 'kicked' in low or 'throttled' in low or 'econnreset' in low or 'uncaught' in low:
+                    print(f"      {line[:160]}")
+        except Exception:
             pass
 
     def stop_all(self):
-        """Stop all bots"""
-        print("\n" + "="*60)
-        print("STOPPING ALL BOTS")
-        print("="*60)
-        
-        for idx, p in enumerate(self.procs):
+        print("\nMenghentikan semua bot...")
+        for p in self.procs:
             try:
-                if p.poll() is None:
+                if p.poll() is None and p.stdin:
+                    p.stdin.close()  # bot menyimpan statistik lalu keluar
+            except Exception:
+                pass
+        deadline = time.time() + 5
+        for p in self.procs:
+            try:
+                p.wait(timeout=max(0.1, deadline - time.time()))
+            except Exception:
+                try:
                     p.terminate()
                     p.wait(timeout=3)
-            except:
-                try:
-                    p.kill()
-                except:
-                    pass
-        
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
         self.procs.clear()
-        print("All bots stopped")
-        print("="*60 + "\n")
+        print("Semua bot berhenti.\n")
+
+
+# ---------------------------------------------------------------------------
+# Tester
+# ---------------------------------------------------------------------------
+
+BOT_TYPES = {
+    'wander': {'script': 'wander_bot.js', 'prefix': 'W_'},
+    'lava': {'script': 'lava_bot.js', 'prefix': 'LR_'},
+}
 
 
 class EnhancedPerformanceTester:
-    """Performance tester with sequential mode for strict throttle"""
-    
+
     def __init__(self, config_path="config.json"):
-        with open(config_path, 'r') as f:
+        with open(config_path, 'r', encoding='utf-8') as f:
             self.config = json.load(f)
-        
-        self.server_host = self.config["server"]["host"]
-        self.server_port = self.config["server"]["port"]
+        self.server = self.config["server"]
+        self.server_host = self.server["host"]
+        self.server_port = self.server["port"]
         self.test_start_time = None
 
     async def run_test(self, scenario_name="quick"):
-        """Run performance test"""
-        # Handle custom scenario (dict) or predefined scenario (string)
         if isinstance(scenario_name, dict):
             scenario = scenario_name
+            label = 'custom'
         else:
             scenario = self.config["scenarios"].get(scenario_name)
+            label = scenario_name
             if not scenario:
-                print(f"Scenario '{scenario_name}' not found!")
+                print(f"Skenario '{scenario_name}' tidak ada di config.json!")
                 return
-        
-        print(f"\n{'='*70}")
-        print(f"MINECRAFT SERVER PERFORMANCE TEST")
-        print(f"{'='*70}")
-        if isinstance(scenario_name, dict):
-            print(f"Scenario:        CUSTOM")
-            print(f"Description:     {scenario['description']}")
-            print(f"Target bots:     {scenario['player_count']}")
-            print(f"Duration:        {scenario['duration_minutes']} minutes")
-        else:
-            print(f"Scenario:        {scenario_name.upper()}")
-            print(f"Description:     {scenario['description']}")
-            print(f"Target bots:     {scenario['player_count']}")
-            print(f"Duration:        {scenario['duration_minutes']} minutes")
-        print(f"Server:          {self.server_host}:{self.server_port}")
-        print(f"Mode:            SEQUENTIAL (Ultra Conservative)")
-        print(f"{'='*70}\n")
-        
-        self.test_start_time = datetime.now()
-        
-        bot_manager = SequentialBotManager(
-            self.server_host,
-            self.server_port,
-            prefix="W_"
-        )
-        
-        player_count = scenario["player_count"]
-        delay = 6.0
-        # Determine delay based on bot count
 
-        print(f"\n>>> DEPLOYING BOTS (SEQUENTIAL MODE)")
-        spawned_count = bot_manager.spawn_sequential(
-            total_bots=player_count,
-            delay_per_bot=delay
-        )
-        
-        if spawned_count == 0:
-            print("XX No bots spawned! Aborting test.")
+        bot_type = scenario.get('bot', 'wander')
+        bot_def = BOT_TYPES.get(bot_type)
+        if not bot_def:
+            print(f"Jenis bot '{bot_type}' tidak dikenal (pilihan: {', '.join(BOT_TYPES)})")
             return
-        
-        if scenario["duration_minutes"] > 0:
-            print(f"\n>>> RUNNING TEST FOR {scenario['duration_minutes']} MINUTES")
-            end_time = datetime.now() + timedelta(minutes=scenario['duration_minutes'])
-            print(f"    Test will complete at: {end_time.strftime('%H:%M:%S')}")
+        delay = float(scenario.get('join_delay_seconds', 6.0))
+        per_proc = int(scenario.get('bots_per_process', 1 if bot_type == 'wander' else 10))
+        version = scenario.get('version', self.server.get('version'))
 
-            duration_sec = scenario["duration_minutes"] * 60
-            start_time = time.time()
+        print(f"\n{'=' * 70}")
+        print("MINECRAFT SERVER PERFORMANCE TEST")
+        print(f"{'=' * 70}")
+        print(f"Skenario:        {label.upper()}")
+        print(f"Deskripsi:       {scenario.get('description', '-')}")
+        print(f"Jenis bot:       {bot_type}")
+        print(f"Jumlah bot:      {scenario['player_count']}")
+        print(f"Durasi:          {scenario['duration_minutes']} menit (0 = sampai Ctrl+C)")
+        print(f"Server:          {self.server_host}:{self.server_port}" + (f" (bot v{version})" if version else ""))
+        print(f"{'=' * 70}\n")
+        if bot_type == 'lava':
+            print("Langkah di server (console/admin), setelah semua bot masuk:")
+            print("  1. cup.enabled: false di config AlstoreLava, bot TIDAK di-op")
+            print("  2. /lava start kualifikasi   (atau final)")
+            print("  3. opsional: /lava speed 4   supaya ronde 40 menit selesai ~10 menit\n")
 
-            while time.time() - start_time < duration_sec:
-                elapsed = time.time() - start_time
-                remaining = duration_sec - elapsed
-
-                print(f"    Progress: {elapsed/60:.1f}/{scenario['duration_minutes']:.1f} min | "
-                      f"Remaining: {remaining/60:.1f} min", end='\r')
-
-                await asyncio.sleep(10)
-        else:
-            # Unlimited mode
-            print(f"\n>>> RUNNING UNLIMITED TEST (Press Ctrl+C to stop)")
-            start_time = time.time()
-
-            try:
-                while True:
-                    elapsed = time.time() - start_time
-                    print(f"    Progress: {elapsed/60:.1f} min (Unlimited)", end='\r')
-                    await asyncio.sleep(10)
-            except KeyboardInterrupt:
-                print(f"\n\n>>> TEST STOPPED BY USER")
-        
-        print(f"\n\n>>> TEST COMPLETE")
-        
-        bot_manager.stop_all()
-        
-        self._generate_report(scenario_name, spawned_count)
-
-    def _generate_report(self, scenario_name, spawned_count):
-        """Generate test report"""
-        print(f"\n{'='*70}")
-        if isinstance(scenario_name, dict):
-            if scenario_name.get('duration_minutes', 0) == 0:
-                print(f"TEST REPORT - CUSTOM (UNLIMITED)")
-            else:
-                print(f"TEST REPORT - CUSTOM")
-        else:
-            print(f"TEST REPORT - {scenario_name.upper()}")
-        print(f"{'='*70}")
-        print(f"Bots spawned:    {spawned_count}")
-        print(f"Start time:      {self.test_start_time.strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"End time:        {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-
+        self.test_start_time = datetime.now()
+        stamp = self.test_start_time.strftime('%Y%m%d_%H%M%S')
         stats_dir = os.path.join('results', 'bot_stats')
-        if os.path.exists(stats_dir):
-            stats_files = glob.glob(os.path.join(stats_dir, 'W_*.json'))
+        for old in glob.glob(os.path.join(stats_dir, f"{bot_def['prefix']}*.json")):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
 
-            if stats_files:
-                print(f"Stats collected: {len(stats_files)} bots")
+        monitor = ServerMonitor(self.server, os.path.join('results', f'monitor_{label}_{stamp}.csv'),
+                                interval=float(scenario.get('monitor_interval_seconds', 5)),
+                                lava_status=(bot_type == 'lava'))
+        monitor.start()
 
-                total_distance = 0
-                total_chunks = 0
+        manager = SequentialBotManager(self.server_host, self.server_port,
+                                       script=bot_def['script'], prefix=bot_def['prefix'],
+                                       version=version)
+        spawned = 0
+        try:
+            spawned = manager.spawn_sequential(scenario['player_count'], delay, per_proc)
+            if spawned == 0:
+                print("XX Tidak ada bot yang jalan. Tes dibatalkan.")
+                return
+            await self._wait(scenario['duration_minutes'], monitor)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            print("\n\n>>> TES DIHENTIKAN")
+        finally:
+            manager.stop_all()
+            monitor.stop()
+            self._generate_report(label, scenario, bot_def['prefix'], spawned, monitor, stamp)
 
-                for f in stats_files:
-                    try:
-                        with open(f, 'r') as sf:
-                            data = json.load(sf)
-                            total_distance += data.get('distance2D', 0)
-                            total_chunks += data.get('uniqueChunks', 0)
-                    except:
-                        pass
+    async def _wait(self, minutes, monitor):
+        start = time.time()
+        total = minutes * 60
+        while total <= 0 or time.time() - start < total:
+            elapsed = (time.time() - start) / 60
+            last = monitor.rows[-1] if monitor.rows else {}
+            info = ''
+            if last:
+                info = f" | TPS {last.get('tps_1m')} MSPT {last.get('mspt_avg_5s')} pemain {last.get('players')}"
+                if last.get('lava_y') is not None:
+                    info += f" lava Y={last['lava_y']} hidup {last.get('alive')}"
+            target = f"/{minutes:g}" if total > 0 else ""
+            print(f"    {elapsed:.1f}{target} menit{info}          ", end='\r')
+            await asyncio.sleep(5)
 
-                if len(stats_files) > 0:
-                    print(f"Total distance:  {total_distance:.1f} blocks")
-                    print(f"Total chunks:    {total_chunks}")
-                    print(f"Avg per bot:     {total_distance/len(stats_files):.1f} blocks, "
-                          f"{total_chunks/len(stats_files):.1f} chunks")
+    def _generate_report(self, label, scenario, prefix, spawned, monitor, stamp):
+        report = {
+            'scenario': label,
+            'bot': scenario.get('bot', 'wander'),
+            'bots_requested': scenario['player_count'],
+            'bots_started': spawned,
+            'start': self.test_start_time.strftime('%Y-%m-%d %H:%M:%S'),
+            'end': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'server': monitor.summary(),
+        }
 
-        print(f"{'='*70}\n")
+        bots = []
+        for f in glob.glob(os.path.join('results', 'bot_stats', f'{prefix}*.json')):
+            try:
+                with open(f, 'r', encoding='utf-8') as sf:
+                    bots.append(json.load(sf))
+            except Exception:
+                pass
+        if bots:
+            agg = {'bots_with_stats': len(bots)}
+            for key in ('deaths', 'blocksPlaced', 'blocksDug', 'snowballs', 'pearls',
+                        'distance2D', 'uniqueChunks', 'connects'):
+                values = [b.get(key, 0) or 0 for b in bots]
+                if any(values):
+                    agg[key] = round(sum(values), 1)
+            kicks = [k['reason'] for b in bots for k in b.get('kicks', [])]
+            if kicks:
+                agg['kicks'] = len(kicks)
+                agg['kick_reasons'] = sorted(set(kicks))[:10]
+            report['bots'] = agg
+
+        os.makedirs('results', exist_ok=True)
+        path = os.path.join('results', f'report_{label}_{stamp}.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+
+        print(f"\n{'=' * 70}")
+        print(f"LAPORAN - {label.upper()}")
+        print(f"{'=' * 70}")
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(f"\nDisimpan: {path}")
+        if monitor.rows:
+            print(f"Data per {monitor.interval:.0f} detik: {monitor.csv_path}")
+        print(f"{'=' * 70}\n")
+
+
+def ask_scenario(tester):
+    print("Skenario yang tersedia:")
+    for idx, (name, cfg) in enumerate(tester.config["scenarios"].items(), 1):
+        print(f"  {idx}. {name:12s} - {cfg.get('description', '')}")
+    print("  custom       - atur sendiri")
+    print("\nKetik nama skenario (Enter = quick): ", end='')
+    choice = input().strip()
+    if not choice:
+        return "quick"
+    names = list(tester.config["scenarios"])
+    if choice.isdigit() and 1 <= int(choice) <= len(names):
+        return names[int(choice) - 1]
+    if choice != "custom":
+        return choice
+    try:
+        bot = input("Jenis bot (lava/wander, Enter = lava): ").strip() or 'lava'
+        count = int(input("Jumlah bot: ").strip())
+        duration = int(input("Durasi (menit, 0 = sampai Ctrl+C): ").strip() or 0)
+        if count <= 0 or duration < 0:
+            raise ValueError
+        return {"bot": bot, "player_count": count, "duration_minutes": duration,
+                "join_delay_seconds": 4, "bots_per_process": 10,
+                "description": f"{count} bot {bot} - custom"}
+    except ValueError:
+        print("XX Input tidak valid, memakai quick.")
+        return "quick"
 
 
 async def main():
+    parser = argparse.ArgumentParser(description="Minecraft server stress tester")
+    parser.add_argument('--config', default='config.json')
+    parser.add_argument('--scenario', help='nama skenario di config.json (tanpa menu)')
+    args = parser.parse_args()
+
     print("""
 ===========================================
-MINECRAFT SERVER PERFORMANCE TESTER - SEQUENTIAL MODE
-  For Servers with VERY Strict Connection Throttle
+MINECRAFT SERVER PERFORMANCE TESTER
 ===========================================
     """)
-    
-    tester = EnhancedPerformanceTester("config.json")
-    
-    print("\n[WARNING] This server has VERY strict throttle settings!")
-    print("   Sequential mode will spawn bots one-by-one slowly.\n")
-    
-    print("Available scenarios:")
-    for idx, (name, config) in enumerate(tester.config["scenarios"].items(), 1):
-        print(f"  {idx}. {name:10s} - {config['description']}")
-    
-    print("\nEnter scenario name (or press Enter for 'quick'): ", end='')
-    scenario_input = input().strip()
-
-    if not scenario_input:
-        scenario = "quick"
-    elif scenario_input == "custom":
-        # Custom scenario
-        print("\n--- CUSTOM SCENARIO ---")
-        try:
-            player_count = int(input("Enter number of bots: ").strip())
-            duration_input = input("Enter test duration (minutes, or 0 for unlimited): ").strip()
-            duration_minutes = int(duration_input) if duration_input else 0
-
-            if player_count <= 0:
-                print("XX Bot count must be positive! Using quick scenario.")
-                scenario = "quick"
-            elif duration_minutes < 0:
-                print("XX Duration cannot be negative! Using quick scenario.")
-                scenario = "quick"
-            else:
-                # Create custom scenario dict
-                scenario = {
-                    "player_count": player_count,
-                    "duration_minutes": duration_minutes,
-                    "description": f"{player_count} bots - Custom test" + (" (Unlimited)" if duration_minutes == 0 else "")
-                }
-        except ValueError:
-            print("XX Invalid input! Using quick scenario.")
-            scenario = "quick"
-    else:
-        scenario = scenario_input
-
+    tester = EnhancedPerformanceTester(args.config)
+    scenario = args.scenario or ask_scenario(tester)
     await tester.run_test(scenario)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

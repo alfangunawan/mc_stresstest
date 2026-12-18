@@ -1,39 +1,55 @@
 {
   "server": {
-        "host": "ip",
-        "port": 25572,
-        "rcon_port": 25912,
-        "rcon_password": "password",
-        "bot_mode": "real_moving" 
-    },
+    "host": "ip",
+    "port": 25572,
+    "version": "1.21.8",
+    "rcon_port": 25912,
+    "rcon_password": "password"
+  },
   "scenarios": {
+    "lava_smoke": {
+      "bot": "lava",
+      "player_count": 6,
+      "duration_minutes": 0,
+      "join_delay_seconds": 4,
+      "bots_per_process": 6,
+      "description": "Lava is Rising - uji coba 6 bot, sampai Ctrl+C"
+    },
+    "lava_heat30": {
+      "bot": "lava",
+      "player_count": 30,
+      "duration_minutes": 0,
+      "join_delay_seconds": 4,
+      "bots_per_process": 10,
+      "description": "Lava is Rising - 1 heat kualifikasi, 30 bot, sampai Ctrl+C"
+    },
+    "lava_final15": {
+      "bot": "lava",
+      "player_count": 15,
+      "duration_minutes": 0,
+      "join_delay_seconds": 4,
+      "bots_per_process": 15,
+      "description": "Lava is Rising - final, 15 bot, sampai Ctrl+C"
+    },
     "quick": {
       "player_count": 2,
       "duration_minutes": 10,
-      "world_gen_chunks": 10,
-      "entity_spawn_rate": "low",
-      "description": "Quick test - 10 minute"
+      "description": "Wander - 2 bot, 10 menit"
     },
     "light": {
       "player_count": 3,
       "duration_minutes": 10,
-      "world_gen_chunks": 30,
-      "entity_spawn_rate": "low",
-      "description": "Light load - 3 players, 10 min"
+      "description": "Wander - 3 bot, 10 menit"
     },
     "medium": {
       "player_count": 6,
       "duration_minutes": 10,
-      "world_gen_chunks": 60,
-      "entity_spawn_rate": "medium",
-      "description": "Medium load - 6 players, 10 min"
+      "description": "Wander - 6 bot, 10 menit"
     },
     "heavy": {
       "player_count": 10,
       "duration_minutes": 15,
-      "world_gen_chunks": 100,
-      "entity_spawn_rate": "high",
-      "description": "Heavy load - 10 players, 15 min"
+      "description": "Wander - 10 bot, 15 menit"
     }
   }
 }
